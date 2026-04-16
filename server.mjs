@@ -60,10 +60,16 @@ async function sendToTelegram(parsed, filename) {
 app.post("/upload", upload.any(), async (req, res) => {
   const secret = req.headers["x-api-secret"] || req.body?.secret;
   if (secret !== API_SECRET) return res.status(401).json({ error: "Unauthorized" });
-  if (!req.files && !req.file) return res.status(400).json({ error: "No audio file" });
-  const file = req.file || req.files?.[0]; const filePath = file.path;
-  const filename = file.originalname || file.filename;
+  
+  const file = req.files?.[0] || req.file;
+  if (!file) return res.status(400).json({ error: "No audio file", fields: req.body, files: req.files });
+  
+  const filePath = file.path;
+  const filename = file.originalname || file.filename || "recording.m4a";
   const mimeType = file.mimetype || "audio/mp4";
+  
+  console.log(`[Server] 파일 수신: ${filename}, type: ${mimeType}`);
+  
   try {
     await bot.sendMessage(TELEGRAM_CHAT_ID, `🎙️ 보이스메모 처리 중...\n📁 \`${filename}\``, { parse_mode: "Markdown" });
     const geminiText = await processAudio(filePath, mimeType);
@@ -98,5 +104,5 @@ bot.on("message", async (msg) => {
 
 app.listen(PORT, () => {
   console.log(`[Server] 포트 ${PORT}에서 실행 중`);
-  bot.sendMessage(TELEGRAM_CHAT_ID, "🟢 VoiceMemoBot 서버 시작됨!").catch(() => {});
+  bot.sendMessage(TELEGRAM_CHAT_ID, "🟢 VoiceMemoBot 서버 재시작됨!").catch(() => {});
 });
