@@ -57,13 +57,13 @@ async function sendToTelegram(parsed, filename) {
   return sent.message_id;
 }
 
-app.post("/upload", upload.single("audio"), async (req, res) => {
+app.post("/upload", upload.any(), async (req, res) => {
   const secret = req.headers["x-api-secret"] || req.body?.secret;
   if (secret !== API_SECRET) return res.status(401).json({ error: "Unauthorized" });
-  if (!req.file) return res.status(400).json({ error: "No audio file" });
-  const filePath = req.file.path;
-  const filename = req.file.originalname || req.file.filename;
-  const mimeType = req.file.mimetype || "audio/mp4";
+  if (!req.files && !req.file) return res.status(400).json({ error: "No audio file" });
+  const file = req.file || req.files?.[0]; const filePath = file.path;
+  const filename = file.originalname || file.filename;
+  const mimeType = file.mimetype || "audio/mp4";
   try {
     await bot.sendMessage(TELEGRAM_CHAT_ID, `🎙️ 보이스메모 처리 중...\n📁 \`${filename}\``, { parse_mode: "Markdown" });
     const geminiText = await processAudio(filePath, mimeType);
