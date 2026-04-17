@@ -25,10 +25,28 @@ const upload = multer({ dest: "/tmp/uploads/" });
 app.use(express.json());
 let pendingMemos = {};
 
+// ===== 확장자 → MIME 타입 =====
+const MIME_MAP = {
+  ".mp3":  "audio/mpeg",
+  ".mp4":  "audio/mp4",
+  ".m4a":  "audio/mp4",
+  ".ogg":  "audio/ogg",
+  ".oga":  "audio/ogg",
+  ".wav":  "audio/wav",
+  ".webm": "audio/webm",
+  ".flac": "audio/flac",
+};
+
+function getMimeType(filename) {
+  const ext = path.extname(filename).toLowerCase();
+  return MIME_MAP[ext] || "audio/mpeg";
+}
+
 // ===== 오디오 처리 =====
 async function processAudio(filePath, filename) {
+  const mimeType = getMimeType(filename);
   const transcription = await groq.audio.transcriptions.create({
-    file: fs.createReadStream(filePath),
+    file: { source: fs.createReadStream(filePath), name: filename, type: mimeType },
     model: "whisper-large-v3",
     language: "ko",
     response_format: "text",
@@ -91,7 +109,8 @@ function downloadFile(url, destPath) {
 
 async function handleTelegramAudio(msg, fileId, filename) {
   const chatId = msg.chat.id.toString();
-  const tmpPath = `/tmp/uploads/tg_${fileId}`;
+  const ext = path.extname(filename) || ".ogg";
+  const tmpPath = `/tmp/uploads/tg_${fileId}${ext}`;
   try {
     await bot.sendMessage(chatId, `🎙️ 보이스메모 처리 중...\n📁 \`${filename}\``, { parse_mode: "Markdown" });
     const fileLink = await bot.getFileLink(fileId);
