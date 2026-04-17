@@ -45,8 +45,11 @@ function getMimeType(filename) {
 // ===== 오디오 처리 =====
 async function processAudio(filePath, filename) {
   const mimeType = getMimeType(filename);
+  const buffer = fs.readFileSync(filePath);
+  const blob = new Blob([buffer], { type: mimeType });
+  const file = new File([blob], filename, { type: mimeType });
   const transcription = await groq.audio.transcriptions.create({
-    file: { source: fs.createReadStream(filePath), name: filename, type: mimeType },
+    file,
     model: "whisper-large-v3",
     language: "ko",
     response_format: "text",
