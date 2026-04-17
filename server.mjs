@@ -1,4 +1,4 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import Groq from "groq-sdk";
 import TelegramBot from "node-telegram-bot-api";
 import express from "express";
 import multer from "multer";
@@ -10,73 +10,76 @@ import dotenv from "dotenv";
 dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const GEMINI_API_KEY   = process.env.GEMINI_API_KEY;
+const GROQ_API_KEY     = process.env.GROQ_API_KEY;
 const TELEGRAM_TOKEN   = process.env.TELEGRAM_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const API_SECRET       = process.env.API_SECRET || "voicebot123";
 const PORT             = process.env.PORT || 3000;
 
-const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
-const bot   = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
-const app   = express();
+const groq = new Groq({ apiKey: GROQ_API_KEY });
+const bot  = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
+const app  = express();
 const upload = multer({ dest: "/tmp/uploads/" });
 
 app.use(express.json());
 let pendingMemos = {};
 
-async function processAudio(filePath, mimeType) {
-  const audioData   = fs.readFileSync(filePath);
-  const base64Audio = audioData.toString("base64");
-  const model  = genAI.getGenerativeModel({ model: "gemini-2.0-flash" });
-  const result = await model.generateContent([
-    { inlineData: { mimeType, data: base64Audio } },
-    `다음 오디오를 한국어로 받아 적어주세요. 그런 다음 아래 형식으로 응답해주세요:\n\n[받아쓰기]\n(전체 내용을 그대로 받아쓰기)\n\n[요약]\n(핵심 내용 2~3줄로 요약)\n\n[주제어]\n(이 메모의 핵심 키워드 3개, 쉼표로 구분)`,
-  ]);
-  return result.response.text();
+async function processAudio(filePath, filename) {
+  const transcription = await groq.audio.transcriptions.create({
+    file: fs.createReadStream(filePath),
+    model: "whisper-large-v3",
+    language: "ko",
+    response_format: "text",
+  });
+
+  const chat = await groq.chat.completions.create({
+    model: "llama-3.3-70b-versatile",
+    messages: [
+      {
+        role: "user",
+        content: `다음 텍스트를 분석해서 아래 형식으로 응답해주세요:\n\n[요약]\n(핵심 내용 2~3줄)\n\n[주제어]\n(핵심 키워드 3개, 쉼표로 구분)\n\n텍스트: ${transcription}`,
+      },
+    ],
+  });
+
+  return { transcription, analysis: chat.choices[0].message.content };
 }
 
-function parseGeminiResponse(text) {
+function parseAnalysis(text) {
   const lines = text.split("\n");
   let section = "";
-  let transcription = [], summary = [], keywords = [];
+  let summary = [], keywords = [];
   for (const line of lines) {
-    if (line.startsWith("[받아쓰기]")) { section = "t"; continue; }
-    if (line.startsWith("[요약]"))    { section = "s"; continue; }
-    if (line.startsWith("[주제어]"))  { section = "k"; continue; }
-    if (section === "t" && line.trim()) transcription.push(line);
+    if (line.startsWith("[요약]"))   { section = "s"; continue; }
+    if (line.startsWith("[주제어]")) { section = "k"; continue; }
     if (section === "s" && line.trim()) summary.push(line);
     if (section === "k" && line.trim()) keywords.push(line);
   }
-  return { transcription: transcription.join("\n"), summary: summary.join("\n"), keywords: keywords.join(", ") };
+  return { summary: summary.join("\n"), keywords: keywords.join(", ") };
 }
 
-async function sendToTelegram(parsed, filename) {
-  const message = `🎙️ *새 보이스메모*\n📁 \`${filename}\`\n\n📝 *받아쓰기*\n${parsed.transcription || "(내용 없음)"}\n\n💡 *요약*\n${parsed.summary || "(요약 없음)"}\n\n🏷️ *주제어*: ${parsed.keywords || "-"}\n\n─────────────────\n어떤 메모장에 저장할까요?\n이 메시지에 *답장*으로 메모장 제목을 보내주세요 ✏️`;
+async function sendToTelegram(transcription, parsed, filename) {
+  const message = `🎙️ *새 보이스메모*\n📁 \`${filename}\`\n\n📝 *받아쓰기*\n${transcription || "(내용 없음)"}\n\n💡 *요약*\n${parsed.summary || "(요약 없음)"}\n\n🏷️ *주제어*: ${parsed.keywords || "-"}\n\n─────────────────\n어떤 메모장에 저장할까요?\n이 메시지에 *답장*으로 메모장 제목을 보내주세요 ✏️`;
   const sent = await bot.sendMessage(TELEGRAM_CHAT_ID, message, { parse_mode: "Markdown" });
-  pendingMemos[sent.message_id] = { ...parsed, filename, timestamp: new Date().toISOString() };
+  pendingMemos[sent.message_id] = { transcription, ...parsed, filename, timestamp: new Date().toISOString() };
   return sent.message_id;
 }
 
 app.post("/upload", upload.any(), async (req, res) => {
   const secret = req.headers["x-api-secret"] || req.body?.secret;
   if (secret !== API_SECRET) return res.status(401).json({ error: "Unauthorized" });
-  
   const file = req.files?.[0] || req.file;
-  if (!file) return res.status(400).json({ error: "No audio file", fields: req.body, files: req.files });
-  
+  if (!file) return res.status(400).json({ error: "No audio file" });
   const filePath = file.path;
   const filename = file.originalname || file.filename || "recording.m4a";
-  const mimeType = file.mimetype || "audio/mp4";
-  
-  console.log(`[Server] 파일 수신: ${filename}, type: ${mimeType}`);
-  
+  console.log(`[Server] 파일 수신: ${filename}`);
   try {
     await bot.sendMessage(TELEGRAM_CHAT_ID, `🎙️ 보이스메모 처리 중...\n📁 \`${filename}\``, { parse_mode: "Markdown" });
-    const geminiText = await processAudio(filePath, mimeType);
-    const parsed     = parseGeminiResponse(geminiText);
-    const messageId  = await sendToTelegram(parsed, filename);
+    const { transcription, analysis } = await processAudio(filePath, filename);
+    const parsed = parseAnalysis(analysis);
+    await sendToTelegram(transcription, parsed, filename);
     fs.unlinkSync(filePath);
-    res.json({ success: true, message_id: messageId });
+    res.json({ success: true });
   } catch (err) {
     console.error("[Server] Error:", err);
     await bot.sendMessage(TELEGRAM_CHAT_ID, `❌ 처리 실패: ${err.message}`).catch(() => {});
@@ -104,5 +107,5 @@ bot.on("message", async (msg) => {
 
 app.listen(PORT, () => {
   console.log(`[Server] 포트 ${PORT}에서 실행 중`);
-  bot.sendMessage(TELEGRAM_CHAT_ID, "🟢 VoiceMemoBot 서버 재시작됨!").catch(() => {});
+  bot.sendMessage(TELEGRAM_CHAT_ID, "🟢 VoiceMemoBot (Groq) 시작됨!").catch(() => {});
 });
