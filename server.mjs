@@ -4,8 +4,10 @@ import express from "express";
 import multer from "multer";
 import fs from "fs";
 import path from "path";
+import os from "os";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
+import ffmpeg from "fluent-ffmpeg";
 
 dotenv.config();
 
@@ -41,7 +43,54 @@ function getMimeType(filename) {
 }
 
 const WHISPER_PROMPT = "한국어 대화 전체를 빠짐없이 받아쓰기 해주세요.";
-const MAX_CHUNK_BYTES = 24 * 1024 * 1024; // 24MB (Groq 25MB 제한 이하)
+const MAX_DIRECT_BYTES = 24 * 1024 * 1024; // 24MB 이하면 분할 없이 직접 전송
+const CHUNK_SECONDS = 300; // 5분 단위 분할
+
+// ffmpeg로 시간 기준 청크 파일 생성, 경로 배열 반환
+function splitAudioByTime(inputPath, outDir) {
+  return new Promise((resolve, reject) => {
+    const pattern = path.join(outDir, "chunk_%03d.m4a");
+    ffmpeg(inputPath)
+      .outputOptions([
+        `-f segment`,
+        `-segment_time ${CHUNK_SECONDS}`,
+        `-reset_timestamps 1`,
+        `-c copy`,
+      ])
+      .output(pattern)
+      .on("end", () => {
+        const files = fs.readdirSync(outDir)
+          .filter((f) => f.startsWith("chunk_") && f.endsWith(".m4a"))
+          .sort()
+          .map((f) => path.join(outDir, f));
+        resolve(files);
+      })
+      .on("error", reject)
+      .run();
+  });
+}
+
+async function transcribeFile(filePath, index = 0) {
+  const buffer = fs.readFileSync(filePath);
+  console.log(`[Whisper] 청크 ${index} — API 호출 직전 (${buffer.length} bytes)`);
+  let result;
+  try {
+    const blob = new Blob([buffer], { type: "audio/mp4" });
+    const file = new File([blob], "audio.m4a", { type: "audio/mp4" });
+    result = await groq.audio.transcriptions.create({
+      file,
+      model: "whisper-large-v3",
+      language: "ko",
+      response_format: "text",
+      prompt: WHISPER_PROMPT,
+    });
+  } catch (err) {
+    console.error(`[Whisper] 청크 ${index} — API 에러:`, err);
+    throw err;
+  }
+  console.log(`[Whisper] 청크 ${index} — 응답 원문:`, result);
+  return result;
+}
 
 async function transcribeBuffer(buffer, mimeType, index = 0) {
   console.log(`[Whisper] 청크 ${index} — API 호출 직전 (${buffer.length} bytes, ${mimeType})`);
@@ -82,15 +131,21 @@ async function processAudio(filePath, filename) {
 
   let transcription;
   try {
-    if (fileBuffer.length > MAX_CHUNK_BYTES) {
-      console.log(`[processAudio] 파일 크기 초과 — 청크 분할 처리`);
-      const chunks = [];
-      for (let offset = 0; offset < fileBuffer.length; offset += MAX_CHUNK_BYTES) {
-        chunks.push(fileBuffer.slice(offset, offset + MAX_CHUNK_BYTES));
+    if (fileBuffer.length > MAX_DIRECT_BYTES) {
+      console.log(`[processAudio] 파일 크기 ${fileBuffer.length} bytes — ffmpeg 시간 기준 분할 처리`);
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "whisper-"));
+      let chunkPaths;
+      try {
+        chunkPaths = await splitAudioByTime(filePath, tmpDir);
+        console.log(`[processAudio] 총 ${chunkPaths.length}개 청크`);
+        const parts = [];
+        for (let i = 0; i < chunkPaths.length; i++) {
+          parts.push(await transcribeFile(chunkPaths[i], i));
+        }
+        transcription = parts.join(" ");
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true }); } catch {}
       }
-      console.log(`[processAudio] 총 ${chunks.length}개 청크`);
-      const parts = await Promise.all(chunks.map((chunk, i) => transcribeBuffer(chunk, mimeType, i)));
-      transcription = parts.join(" ");
     } else {
       transcription = await transcribeBuffer(fileBuffer, mimeType, 0);
     }
