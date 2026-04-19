@@ -1,4 +1,5 @@
 import Groq from "groq-sdk";
+import OpenAI from "openai";
 import TelegramBot from "node-telegram-bot-api";
 import express from "express";
 import multer from "multer";
@@ -11,12 +12,14 @@ dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GROQ_API_KEY     = process.env.GROQ_API_KEY;
+const OPENAI_API_KEY   = process.env.OPENAI_API_KEY;
 const TELEGRAM_TOKEN   = process.env.TELEGRAM_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const API_SECRET       = process.env.API_SECRET || "voicebot123";
 const PORT             = process.env.PORT || 3000;
 
-const groq = new Groq({ apiKey: GROQ_API_KEY });
+const groq   = new Groq({ apiKey: GROQ_API_KEY });
+const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
 const bot  = new TelegramBot(TELEGRAM_TOKEN, { polling: false });
 const app  = express();
 const upload = multer({ dest: "/tmp/uploads/" });
@@ -41,7 +44,7 @@ function getMimeType(filename) {
 }
 
 const WHISPER_PROMPT = "한국어 대화 전체를 빠짐없이 받아쓰기 해주세요.";
-const MAX_CHUNK_BYTES = 24 * 1024 * 1024; // 24MB (Groq 25MB 제한 이하)
+const MAX_CHUNK_BYTES = 24 * 1024 * 1024; // 24MB (OpenAI 25MB 제한 이하)
 
 async function transcribeBuffer(buffer, mimeType, index = 0) {
   console.log(`[Whisper] 청크 ${index} — API 호출 직전 (${buffer.length} bytes, ${mimeType})`);
@@ -49,9 +52,9 @@ async function transcribeBuffer(buffer, mimeType, index = 0) {
   try {
     const blob = new Blob([buffer], { type: mimeType });
     const file = new File([blob], "audio.m4a", { type: mimeType });
-    result = await groq.audio.transcriptions.create({
+    result = await openai.audio.transcriptions.create({
       file,
-      model: "whisper-large-v3",
+      model: "whisper-1",
       language: "ko",
       response_format: "text",
       prompt: WHISPER_PROMPT,
