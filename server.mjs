@@ -40,17 +40,39 @@ function getMimeType(filename) {
   return MIME_MAP[ext] || "audio/mpeg";
 }
 
-// ===== 오디오 처리 =====
-async function processAudio(filePath, filename) {
-  const fileBuffer = fs.readFileSync(filePath);
-  const blob = new Blob([fileBuffer], { type: "audio/mp4" });
-  const file = new File([blob], "audio.m4a", { type: "audio/mp4" });
-  const transcription = await groq.audio.transcriptions.create({
+const WHISPER_PROMPT = "한국어 대화 전체를 빠짐없이 받아쓰기 해주세요.";
+const MAX_CHUNK_BYTES = 24 * 1024 * 1024; // 24MB (Groq 25MB 제한 이하)
+
+async function transcribeBuffer(buffer, mimeType) {
+  const blob = new Blob([buffer], { type: mimeType });
+  const file = new File([blob], "audio.m4a", { type: mimeType });
+  const result = await groq.audio.transcriptions.create({
     file,
     model: "whisper-large-v3",
     language: "ko",
     response_format: "text",
+    prompt: WHISPER_PROMPT,
   });
+  return result;
+}
+
+// ===== 오디오 처리 =====
+async function processAudio(filePath, filename) {
+  const fileBuffer = fs.readFileSync(filePath);
+  const mimeType = getMimeType(filename);
+
+  let transcription;
+  if (fileBuffer.length > MAX_CHUNK_BYTES) {
+    console.log(`[Transcription] 파일 크기 ${fileBuffer.length} bytes — 청크 분할 처리`);
+    const chunks = [];
+    for (let offset = 0; offset < fileBuffer.length; offset += MAX_CHUNK_BYTES) {
+      chunks.push(fileBuffer.slice(offset, offset + MAX_CHUNK_BYTES));
+    }
+    const parts = await Promise.all(chunks.map((chunk) => transcribeBuffer(chunk, mimeType)));
+    transcription = parts.join(" ");
+  } else {
+    transcription = await transcribeBuffer(fileBuffer, mimeType);
+  }
 
   const chat = await groq.chat.completions.create({
     model: "llama-3.3-70b-versatile",
