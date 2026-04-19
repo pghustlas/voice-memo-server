@@ -62,6 +62,7 @@ async function processAudio(filePath, filename) {
     ],
   });
 
+  console.log("[Transcription]", transcription);
   return { transcription, analysis: chat.choices[0].message.content };
 }
 
