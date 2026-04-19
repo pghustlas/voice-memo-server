@@ -43,49 +43,83 @@ function getMimeType(filename) {
 const WHISPER_PROMPT = "한국어 대화 전체를 빠짐없이 받아쓰기 해주세요.";
 const MAX_CHUNK_BYTES = 24 * 1024 * 1024; // 24MB (Groq 25MB 제한 이하)
 
-async function transcribeBuffer(buffer, mimeType) {
-  const blob = new Blob([buffer], { type: mimeType });
-  const file = new File([blob], "audio.m4a", { type: mimeType });
-  const result = await groq.audio.transcriptions.create({
-    file,
-    model: "whisper-large-v3",
-    language: "ko",
-    response_format: "text",
-    prompt: WHISPER_PROMPT,
-  });
+async function transcribeBuffer(buffer, mimeType, index = 0) {
+  console.log(`[Whisper] 청크 ${index} — API 호출 직전 (${buffer.length} bytes, ${mimeType})`);
+  let result;
+  try {
+    const blob = new Blob([buffer], { type: mimeType });
+    const file = new File([blob], "audio.m4a", { type: mimeType });
+    result = await groq.audio.transcriptions.create({
+      file,
+      model: "whisper-large-v3",
+      language: "ko",
+      response_format: "text",
+      prompt: WHISPER_PROMPT,
+    });
+  } catch (err) {
+    console.error(`[Whisper] 청크 ${index} — API 에러:`, err);
+    throw err;
+  }
+  console.log(`[Whisper] 청크 ${index} — 응답 원문:`, result);
   return result;
 }
 
 // ===== 오디오 처리 =====
 async function processAudio(filePath, filename) {
-  const fileBuffer = fs.readFileSync(filePath);
-  const mimeType = getMimeType(filename);
+  console.log(`[processAudio] 시작 — 파일: ${filename}, 경로: ${filePath}`);
 
-  let transcription;
-  if (fileBuffer.length > MAX_CHUNK_BYTES) {
-    console.log(`[Transcription] 파일 크기 ${fileBuffer.length} bytes — 청크 분할 처리`);
-    const chunks = [];
-    for (let offset = 0; offset < fileBuffer.length; offset += MAX_CHUNK_BYTES) {
-      chunks.push(fileBuffer.slice(offset, offset + MAX_CHUNK_BYTES));
-    }
-    const parts = await Promise.all(chunks.map((chunk) => transcribeBuffer(chunk, mimeType)));
-    transcription = parts.join(" ");
-  } else {
-    transcription = await transcribeBuffer(fileBuffer, mimeType);
+  let fileBuffer;
+  try {
+    fileBuffer = fs.readFileSync(filePath);
+    console.log(`[processAudio] 파일 읽기 완료 — ${fileBuffer.length} bytes`);
+  } catch (err) {
+    console.error("[processAudio] 파일 읽기 에러:", err);
+    throw err;
   }
 
-  const chat = await groq.chat.completions.create({
-    model: "llama-3.3-70b-versatile",
-    messages: [
-      {
-        role: "user",
-        content: `다음 텍스트를 분석해서 아래 형식으로 응답해주세요:\n\n[요약]\n(핵심 내용 2~3줄)\n\n[주제어]\n(핵심 키워드 3개, 쉼표로 구분)\n\n텍스트: ${transcription}`,
-      },
-    ],
-  });
+  const mimeType = getMimeType(filename);
+  console.log(`[processAudio] MIME 타입: ${mimeType}`);
 
-  console.log("[Transcription]", transcription);
-  return { transcription, analysis: chat.choices[0].message.content };
+  let transcription;
+  try {
+    if (fileBuffer.length > MAX_CHUNK_BYTES) {
+      console.log(`[processAudio] 파일 크기 초과 — 청크 분할 처리`);
+      const chunks = [];
+      for (let offset = 0; offset < fileBuffer.length; offset += MAX_CHUNK_BYTES) {
+        chunks.push(fileBuffer.slice(offset, offset + MAX_CHUNK_BYTES));
+      }
+      console.log(`[processAudio] 총 ${chunks.length}개 청크`);
+      const parts = await Promise.all(chunks.map((chunk, i) => transcribeBuffer(chunk, mimeType, i)));
+      transcription = parts.join(" ");
+    } else {
+      transcription = await transcribeBuffer(fileBuffer, mimeType, 0);
+    }
+    console.log("[processAudio] 최종 transcription:", transcription);
+  } catch (err) {
+    console.error("[processAudio] Whisper 단계 에러:", err);
+    throw err;
+  }
+
+  let analysis;
+  try {
+    console.log("[processAudio] LLaMA 분석 호출 직전");
+    const chat = await groq.chat.completions.create({
+      model: "llama-3.3-70b-versatile",
+      messages: [
+        {
+          role: "user",
+          content: `다음 텍스트를 분석해서 아래 형식으로 응답해주세요:\n\n[요약]\n(핵심 내용 2~3줄)\n\n[주제어]\n(핵심 키워드 3개, 쉼표로 구분)\n\n텍스트: ${transcription}`,
+        },
+      ],
+    });
+    analysis = chat.choices[0].message.content;
+    console.log("[processAudio] LLaMA 응답:", analysis);
+  } catch (err) {
+    console.error("[processAudio] LLaMA 단계 에러:", err);
+    throw err;
+  }
+
+  return { transcription, analysis };
 }
 
 function parseAnalysis(text) {
